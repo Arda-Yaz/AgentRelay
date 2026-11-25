@@ -1,0 +1,18 @@
+{
+  "question": "Which store should we use for single-host workflow checkpoints?",
+  "alternatives": ["SQLite", "JSON files"],
+  "evidence": [
+    {
+      "id": "prototype-1",
+      "alternative": "SQLite",
+      "observation": "The prototype committed the checkpoint and its audit event in one transaction.",
+      "source": "Illustrative prototype note A"
+    },
+    {
+      "id": "prototype-2",
+      "alternative": "JSON files",
+      "observation": "The prototype made individual writes easy to inspect, but coordinating two writes required extra recovery logic.",
+      "source": "Illustrative prototype note B"
+    }
+  ]
+}
