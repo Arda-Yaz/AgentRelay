@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from enum import StrEnum
 
 
@@ -124,6 +125,7 @@ class Failure:
     code: str
     phase: Phase
     missing_alternatives: tuple[str, ...] = ()
+    cause: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,14 @@ class Run:
     review: Review | None = None
     approval: Approval | None = None
     failure: Failure | None = None
+    deadline_at: datetime | None = None
 
     @property
     def result(self) -> Draft | None:
         return self.draft if self.phase == Phase.COMPLETED else None
+
+    def to_dict(self) -> dict:
+        checkpoint = asdict(self)
+        if self.deadline_at is not None:
+            checkpoint["deadline_at"] = self.deadline_at.isoformat()
+        return checkpoint

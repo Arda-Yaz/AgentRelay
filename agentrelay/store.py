@@ -4,15 +4,17 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 
-from .domain import ACTIVE_PHASES, Approval, BriefRequest, Draft, Evidence, Failure, Finding, Phase, Plan, Review, Run, Verdict
+from .domain import Approval, BriefRequest, Draft, Evidence, Failure, Finding, Phase, Plan, Review, Run, Verdict
 from .workflow import Conflict, Transition
 
 
 def _decode(payload: str) -> Run:
     state = json.loads(payload)
+    if deadline := state.get("deadline_at"):
+        state["deadline_at"] = datetime.fromisoformat(deadline)
     state["phase"] = Phase(state["phase"])
     state["request"] = BriefRequest.parse(state["request"])
     state["evidence"] = tuple(Evidence(**item) for item in state["evidence"])
@@ -30,6 +32,7 @@ def _decode(payload: str) -> Run:
     if failure := state["failure"]:
         state["failure"] = Failure(
             failure["code"], Phase(failure["phase"]), tuple(failure["missing_alternatives"]),
+            failure.get("cause"),
         )
     return Run(**state)
 
@@ -62,14 +65,20 @@ class SQLiteStore:
                         phase TEXT NOT NULL,
                         attempt INTEGER NOT NULL,
                         failure_code TEXT,
+                        elapsed_ms REAL,
+                        cause TEXT,
                         recorded_at TEXT NOT NULL DEFAULT (
                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                         ),
                         PRIMARY KEY (run_id, version)
                     )
                 """)
-                db.execute("PRAGMA user_version = 1")
-            elif version != 1:
+                db.execute("PRAGMA user_version = 2")
+            elif version == 1:
+                db.execute("ALTER TABLE events ADD COLUMN elapsed_ms REAL")
+                db.execute("ALTER TABLE events ADD COLUMN cause TEXT")
+                db.execute("PRAGMA user_version = 2")
+            elif version != 2:
                 raise ValueError(f"unsupported checkpoint schema version: {version}")
 
     @contextmanager
@@ -83,7 +92,7 @@ class SQLiteStore:
         with self._connection() as db:
             result = db.execute(
                 "INSERT INTO runs VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (run.id, run.version, json.dumps(asdict(run))),
+                (run.id, run.version, json.dumps(run.to_dict())),
             )
             if result.rowcount != 1:
                 raise Conflict("run ID already exists")
@@ -103,24 +112,29 @@ class SQLiteStore:
         with self._connection() as db:
             updated = db.execute(
                 "UPDATE runs SET version = ?, checkpoint = ? WHERE id = ? AND version = ?",
-                (run.version, json.dumps(asdict(run)), run.id, previous.version),
+                (run.version, json.dumps(run.to_dict()), run.id, previous.version),
             )
             if updated.rowcount != 1:
                 raise Conflict("run changed before the transition could be saved")
-            self._insert_event(db, run, transition.event, previous)
+            self._insert_event(
+                db, run, transition.event, previous, transition.elapsed_ms, transition.cause,
+            )
         return run
 
     @staticmethod
     def _insert_event(
         db: sqlite3.Connection, run: Run, kind: str, previous: Run | None,
+        elapsed_ms: float | None = None, cause: str | None = None,
     ) -> None:
         db.execute("""
-            INSERT INTO events (run_id, version, kind, previous_phase, phase, attempt, failure_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO events (
+                run_id, version, kind, previous_phase, phase, attempt, failure_code, elapsed_ms, cause
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             run.id, run.version, kind, previous.phase if previous else None, run.phase,
-            previous.attempt + 1 if previous and previous.phase in ACTIVE_PHASES else 0,
+            previous.attempt + 1 if previous is not None and elapsed_ms is not None else 0,
             run.failure.code if run.failure else None,
+            elapsed_ms, cause,
         ))
 
     def trace(self, run_id: str) -> list[dict]:

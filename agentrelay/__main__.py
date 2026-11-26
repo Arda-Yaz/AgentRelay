@@ -51,12 +51,15 @@ def main(argv: list[str] | None = None) -> int:
             run = runner.decide(args.run_id, approval)
         else:
             run = store.get(args.run_id)
-        output = asdict(run)
+        output = run.to_dict()
         output["result"] = asdict(run.result) if run.result is not None else None
         print(json.dumps(output, indent=2))
         return 0
-    except (Conflict, RunNotFound, ValueError, OSError, sqlite3.Error) as exc:
+    except (Conflict, RunNotFound, ValueError) as exc:
         print(f"AgentRelay: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, sqlite3.Error):
+        print("AgentRelay: could not read or write request or checkpoint data", file=sys.stderr)
         return 1
 
 
