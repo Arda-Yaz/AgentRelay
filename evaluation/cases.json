@@ -1,0 +1,82 @@
+{
+  "request": {
+    "question": "Which format should store local workflow checkpoints?",
+    "alternatives": [" JSON files ", "SQLite"],
+    "evidence": [
+      {
+        "id": "sqlite-b",
+        "alternative": "sqlite",
+        "observation": "A transaction stored the checkpoint and its event.",
+        "source": "Prototype B"
+      },
+      {
+        "id": "json-a",
+        "alternative": " JSON FILES ",
+        "observation": "The checkpoint could be inspected in a text editor.",
+        "source": "Prototype A"
+      },
+      {
+        "id": "sqlite-a",
+        "alternative": "SQLite",
+        "observation": "The database reopened with the last committed version.",
+        "source": "Prototype C"
+      }
+    ]
+  },
+  "expected_findings": [
+    {
+      "alternative": "JSON files",
+      "summary": "The checkpoint could be inspected in a text editor.",
+      "evidence_ids": ["json-a"]
+    },
+    {
+      "alternative": "SQLite",
+      "summary": "The database reopened with the last committed version. A transaction stored the checkpoint and its event.",
+      "evidence_ids": ["sqlite-a", "sqlite-b"]
+    }
+  ],
+  "cases": [
+    {
+      "id": "approve",
+      "evidence_ids": ["sqlite-b", "json-a", "sqlite-a"],
+      "decision": "approve",
+      "phase": "completed",
+      "route": [
+        ["created", "plan"],
+        ["planned", "research"],
+        ["evidence_collected", "analyze"],
+        ["drafted", "review"],
+        ["approval_requested", "awaiting_approval"],
+        ["approved", "completed"]
+      ]
+    },
+    {
+      "id": "reject",
+      "evidence_ids": ["sqlite-b", "json-a", "sqlite-a"],
+      "decision": "reject",
+      "phase": "rejected",
+      "route": [
+        ["created", "plan"],
+        ["planned", "research"],
+        ["evidence_collected", "analyze"],
+        ["drafted", "review"],
+        ["approval_requested", "awaiting_approval"],
+        ["rejected", "rejected"]
+      ]
+    },
+    {
+      "id": "missing-alternative",
+      "evidence_ids": ["sqlite-b", "sqlite-a"],
+      "phase": "partial",
+      "missing_alternatives": ["JSON files"],
+      "route": [["created", "plan"], ["planned", "research"], ["evidence_incomplete", "partial"]]
+    },
+    {
+      "id": "empty-evidence",
+      "evidence_ids": [],
+      "phase": "partial",
+      "missing_alternatives": ["JSON files", "SQLite"],
+      "route": [["created", "plan"], ["planned", "research"], ["evidence_incomplete", "partial"]]
+    }
+  ]
+}
