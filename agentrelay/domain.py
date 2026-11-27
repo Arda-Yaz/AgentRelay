@@ -1,6 +1,7 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
+import re
 
 
 class Phase(StrEnum):
@@ -129,6 +130,21 @@ class Failure:
 
 
 @dataclass(frozen=True)
+class ProviderConfig:
+    mode: str = "local"
+    model: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode == "local" and self.model is None:
+            return
+        if (self.mode == "openai" and isinstance(self.model, str)
+                and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}", self.model)
+                and not self.model.lower().startswith("sk-")):
+            return
+        raise ValueError("use local mode without a model or openai mode with a valid model identifier")
+
+
+@dataclass(frozen=True)
 class Run:
     id: str
     request: BriefRequest
@@ -145,6 +161,8 @@ class Run:
     approval: Approval | None = None
     failure: Failure | None = None
     deadline_at: datetime | None = None
+    provider: ProviderConfig = ProviderConfig()
+    stage_timeout_seconds: int | None = None
 
     @property
     def result(self) -> Draft | None:

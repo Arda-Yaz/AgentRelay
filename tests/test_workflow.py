@@ -49,6 +49,34 @@ class WorkflowTests(unittest.TestCase):
     def timed_runner(self, clock, agents=None, store=None):
         return Runner(store or self.store, agents, now=clock.now, elapsed_clock=clock.monotonic)
 
+    def test_configured_stage_budget_survives_resume_and_extends_the_lease(self):
+        clock = FakeClock()
+        run = Run(
+            "long-analysis", self.request, stage_timeout_seconds=20,
+            deadline_at=clock.now() + timedelta(seconds=90),
+        )
+        self.store.create(run)
+        for _ in range(2):
+            run = self.store.save(run, advance(run, Agents(), now=clock.now, elapsed_clock=clock.monotonic))
+        checked_leases = []
+
+        def slow_analysis(*args):
+            from time import time
+
+            with closing(sqlite3.connect(self.database)) as db:
+                expiry, = db.execute("SELECT expires_at FROM execution_leases WHERE run_id = ?", (run.id,)).fetchone()
+            checked_leases.append(expiry - time())
+            clock.seconds += 12
+            return Agents().analyze(*args)
+
+        reopened = SQLiteStore(self.database)
+        self.assertEqual(reopened.get(run.id).stage_timeout_seconds, 20)
+        pending = self.timed_runner(clock, replace(Agents(), analyze=slow_analysis), reopened).drive(run.id)
+        self.assertEqual(pending.phase, Phase.AWAITING_APPROVAL)
+        self.assertEqual(len(checked_leases), 1)
+        self.assertGreater(checked_leases[0], 20)
+        self.assertEqual([event["kind"] for event in reopened.trace(run.id)][-2:], ["drafted", "approval_requested"])
+
     def test_cli_reopens_checkpoint_and_publishes_only_after_approval(self):
         started = self.cli("start", str(self.example), "--run-id", "brief")
         self.assertEqual(started.returncode, 0, started.stderr)
@@ -118,6 +146,35 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(resumed.phase, Phase.AWAITING_APPROVAL)
         self.assertEqual(sum(event["kind"] == "planned" for event in self.store.trace("recover")), 1)
 
+    def test_cli_resumes_after_a_storage_failure_in_another_process(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                CREATE TRIGGER block_draft BEFORE INSERT ON events WHEN NEW.kind = 'drafted'
+                BEGIN SELECT RAISE(ABORT, 'private storage error'); END
+            """)
+        stopped = self.cli("start", str(self.example), "--run-id", "resume")
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        self.assertIn("could not read or write", stopped.stderr)
+        self.assertNotIn("private storage error", stopped.stderr)
+
+        interrupted = self.store.get("resume")
+        prior_events = self.store.trace("resume")
+        self.assertEqual((interrupted.phase, interrupted.version), (Phase.ANALYZE, 2))
+        self.assertIsNone(interrupted.draft)
+        self.assertEqual([event["kind"] for event in prior_events], ["created", "planned", "evidence_collected"])
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TRIGGER block_draft")
+        resumed = self.cli("drive", "resume")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        pending = json.loads(resumed.stdout)
+        self.assertEqual((pending["phase"], pending["version"]), ("awaiting_approval", 4))
+        self.assertEqual(pending["deadline_at"], interrupted.deadline_at.isoformat())
+        self.assertIsNone(pending["result"])
+        events = self.store.trace("resume")
+        self.assertEqual(events[:len(prior_events)], prior_events)
+        self.assertEqual([event["kind"] for event in events[len(prior_events):]], ["drafted", "approval_requested"])
+
     def test_missing_evidence_and_rejection_are_unpublished(self):
         partial = self.runner.start(replace(self.request, evidence=self.request.evidence[:1]), "coverage")
         self.assertEqual(partial.phase, Phase.PARTIAL)
@@ -162,6 +219,38 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(partial.failure.code, "revision_budget_exhausted")
         self.assertEqual(feedback_seen, [None, "Clarify the evidence"])
         self.assertIsNone(partial.result)
+
+    def test_revised_draft_requires_a_fresh_review_before_approval(self):
+        local = Agents()
+        feedback_seen = []
+        reviewed_drafts = []
+
+        def analyze(plan, evidence, feedback, deadline):
+            feedback_seen.append(feedback)
+            draft = local.analyze(plan, evidence, feedback, deadline)
+            if feedback is None:
+                first, *rest = draft.findings
+                return Draft((replace(first, summary=""), *rest))
+            return draft
+
+        def review(plan, evidence, draft, deadline):
+            reviewed_drafts.append(draft)
+            return local.review(plan, evidence, draft, deadline)
+
+        runner = Runner(self.store, replace(local, analyze=analyze, review=review))
+        pending = runner.start(self.request, "revised")
+        self.assertEqual(pending.phase, Phase.AWAITING_APPROVAL)
+        self.assertEqual(pending.review.verdict, Verdict.READY)
+        self.assertTrue(pending.draft.findings[0].summary.strip())
+        self.assertEqual(feedback_seen, [None, "Ground each finding in evidence for its own alternative."])
+        first_reviewed, second_reviewed = reviewed_drafts
+        self.assertEqual(first_reviewed.findings[0].summary, "")
+        self.assertEqual(second_reviewed, pending.draft)
+        self.assertEqual([event["kind"] for event in self.store.trace(pending.id)][-4:], [
+            "drafted", "revision_requested", "drafted", "approval_requested",
+        ])
+        completed = runner.decide(pending.id, Approval(pending.version, True, "reviewer", "Checked revision"))
+        self.assertEqual(completed.result, pending.draft)
 
     def test_conflicting_decisions_cannot_both_commit(self):
         pending = self.runner.start(self.request, "race")
@@ -386,6 +475,8 @@ class WorkflowTests(unittest.TestCase):
             for run in (pending, active, terminal):
                 old_checkpoint = run.to_dict()
                 del old_checkpoint["deadline_at"]
+                del old_checkpoint["provider"]
+                del old_checkpoint["stage_timeout_seconds"]
                 if old_checkpoint["failure"] is not None:
                     del old_checkpoint["failure"]["cause"]
                 db.execute("INSERT INTO runs VALUES (?, ?, ?)", (run.id, run.version, json.dumps(old_checkpoint)))

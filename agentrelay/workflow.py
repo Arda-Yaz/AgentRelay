@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 
-from .agents import Agents, RetryableAgentError, StageDeadline, StageTimeout, review_brief
+from .agents import Agents, ModelCall, RetryableAgentError, StageDeadline, StageTimeout, review_brief
 from .domain import ACTIVE_PHASES, Approval, Draft, Evidence, Failure, Finding, Phase, Plan, Review, Run, Verdict
 
 RUN_TIMEOUT = timedelta(seconds=30)
@@ -26,6 +26,7 @@ class Transition:
     event: str
     elapsed_ms: float | None = None
     cause: str | None = None
+    model_calls: tuple[ModelCall, ...] = ()
 
 
 def _move(run: Run, phase: Phase, event: str, **updates: object) -> Transition:
@@ -55,7 +56,11 @@ def advance(
         return _fail(run, "run_deadline_exceeded")
 
     started = elapsed_clock()
-    deadline = StageDeadline(started + min(remaining, STAGE_TIMEOUT_SECONDS), elapsed_clock)
+    stage_timeout = run.stage_timeout_seconds or STAGE_TIMEOUT_SECONDS
+    model_calls: list[ModelCall] = []
+    deadline = StageDeadline(
+        started + min(remaining, stage_timeout), elapsed_clock, model_calls.append,
+    )
     # Finish classifying late output within the run budget so stage expiry cannot mask a permanent error.
     validation_deadline = StageDeadline(started + remaining, elapsed_clock)
     transition = None
@@ -76,12 +81,12 @@ def advance(
     elif cause == "stage_error":
         transition = _fail(run, cause)
     else:
-        if elapsed >= STAGE_TIMEOUT_SECONDS:
+        if elapsed >= stage_timeout:
             cause = "stage_timeout"
         if cause is not None:
             transition = _retry(run, cause)
     assert transition is not None
-    return replace(transition, elapsed_ms=elapsed_ms)
+    return replace(transition, elapsed_ms=elapsed_ms, model_calls=tuple(model_calls))
 
 
 def _retry(run: Run, cause: str) -> Transition:

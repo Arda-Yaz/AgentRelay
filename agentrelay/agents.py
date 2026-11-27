@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 from .domain import BriefRequest, Draft, Evidence, Finding, Plan, Review, Verdict
 
@@ -14,14 +15,37 @@ class StageTimeout(RetryableAgentError):
     """The cooperative execution deadline has elapsed."""
 
 
+class ModelOutcome(StrEnum):
+    SUCCESS = "success"
+    TIMEOUT = "timeout"
+    TRANSIENT_ERROR = "transient_error"
+    PERMANENT_ERROR = "permanent_error"
+    INVALID_RESPONSE = "invalid_response"
+    CONFIGURATION_ERROR = "configuration_error"
+
+
+@dataclass(frozen=True)
+class ModelCall:
+    outcome: ModelOutcome
+    elapsed_ms: float
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
 @dataclass(frozen=True)
 class StageDeadline:
     expires_at: float
     monotonic: Callable[[], float]
+    record_model_call: Callable[[ModelCall], None] | None = None
+
+    def remaining(self) -> float:
+        remaining = self.expires_at - self.monotonic()
+        if remaining <= 0:
+            raise StageTimeout
+        return remaining
 
     def check(self) -> None:
-        if self.monotonic() >= self.expires_at:
-            raise StageTimeout
+        self.remaining()
 
 
 def plan_brief(request: BriefRequest, deadline: StageDeadline) -> Plan:
