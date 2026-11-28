@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +18,7 @@ from .workflow import Conflict, Transition
 
 BUSY_TIMEOUT_SECONDS = 5.0
 LEASE_SECONDS = 10.0
+SCHEMA_VERSION = 3
 
 
 def _decode(payload: str) -> Run:
@@ -56,7 +57,11 @@ class SQLiteStore:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
             db.execute("BEGIN IMMEDIATE")
+            # Another process may have migrated while this one waited for the lock.
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 db.execute("""
@@ -86,9 +91,9 @@ class SQLiteStore:
             elif version == 1:
                 db.execute("ALTER TABLE events ADD COLUMN elapsed_ms REAL")
                 db.execute("ALTER TABLE events ADD COLUMN cause TEXT")
-            elif version not in (2, 3):
+            elif version not in (2, SCHEMA_VERSION):
                 raise ValueError(f"unsupported checkpoint schema version: {version}")
-            if version < 3:
+            if version < SCHEMA_VERSION:
                 db.execute("ALTER TABLE events ADD COLUMN model_calls TEXT")
                 db.execute("""
                     CREATE TABLE execution_leases (
@@ -97,7 +102,7 @@ class SQLiteStore:
                         expires_at REAL NOT NULL
                     )
                 """)
-                db.execute("PRAGMA user_version = 3")
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -140,14 +145,16 @@ class SQLiteStore:
         try:
             yield token
         finally:
-            with self._connection() as db:
+            # An unreleased lease expires on its own. Preserve the primary result or error.
+            with suppress(sqlite3.Error), self._connection() as db:
                 db.execute("DELETE FROM execution_leases WHERE run_id = ? AND token = ?", (run_id, token))
 
     def renew_execution_lease(self, run_id: str, token: str, *, stage_budget: float) -> None:
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time()
-            lease_seconds = max(LEASE_SECONDS, stage_budget + BUSY_TIMEOUT_SECONDS)
+            # The renewal commit and the checkpoint's write-lock acquisition can each wait.
+            lease_seconds = max(LEASE_SECONDS, stage_budget + 2 * BUSY_TIMEOUT_SECONDS)
             renewed = db.execute("""
                 UPDATE execution_leases SET expires_at = ?
                 WHERE run_id = ? AND token = ? AND expires_at > ?

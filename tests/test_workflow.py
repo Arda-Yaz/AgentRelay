@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from agentrelay.agents import Agents, RetryableAgentError
 from agentrelay.domain import Approval, BriefRequest, Draft, Phase, Review, Run, Verdict
@@ -76,6 +77,72 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(checked_leases), 1)
         self.assertGreater(checked_leases[0], 20)
         self.assertEqual([event["kind"] for event in reopened.trace(run.id)][-2:], ["drafted", "approval_requested"])
+
+    def test_lease_covers_renewal_and_checkpoint_lock_waits(self):
+        clock = FakeClock()
+        run = Run("lock-waits", self.request, deadline_at=clock.now() + timedelta(seconds=30))
+        self.store.create(run)
+        for _ in range(2):
+            run = self.store.save(run, advance(run, Agents(), now=clock.now, elapsed_clock=clock.monotonic))
+        renew_lease = self.store.renew_execution_lease
+        save = self.store.save
+
+        def renew_with_commit_wait(run_id, token, *, stage_budget):
+            renew_lease(run_id, token, stage_budget=stage_budget)
+            clock.seconds += 4.5
+
+        def analyze(*args):
+            clock.seconds += 4.5
+            return Agents().analyze(*args)
+
+        def save_with_lock_wait(previous, transition, *, lease):
+            clock.seconds += 4.5
+            return save(previous, transition, lease=lease)
+
+        # Advance the shared clock at each wait boundary while executing real store transactions.
+        with patch("agentrelay.store.time", clock.monotonic), patch.object(
+            self.store, "renew_execution_lease", side_effect=renew_with_commit_wait,
+        ), patch.object(self.store, "save", side_effect=save_with_lock_wait):
+            pending = self.timed_runner(clock, replace(Agents(), analyze=analyze)).drive(run.id)
+        self.assertEqual(pending.phase, Phase.AWAITING_APPROVAL)
+        self.assertEqual([event["kind"] for event in self.store.trace(run.id)][-2:], ["drafted", "approval_requested"])
+
+    def test_current_schema_cli_reads_while_another_connection_holds_a_write_lock(self):
+        pending = self.runner.start(self.request, "inspect")
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            shown = self.cli("show", pending.id)
+            traced = self.cli("trace", pending.id)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual(json.loads(shown.stdout)["version"], pending.version)
+        self.assertEqual(traced.returncode, 0, traced.stderr)
+        self.assertEqual(json.loads(traced.stdout)[-1]["version"], pending.version)
+
+    def test_lease_cleanup_lock_preserves_committed_result(self):
+        save = self.store.save
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            def save_then_hold_lock(previous, transition, *, lease):
+                committed = save(previous, transition, lease=lease)
+                if committed.phase == Phase.AWAITING_APPROVAL:
+                    writer.execute("BEGIN IMMEDIATE")
+                return committed
+
+            with patch("agentrelay.store.BUSY_TIMEOUT_SECONDS", 0.01), patch.object(
+                self.store, "save", side_effect=save_then_hold_lock,
+            ):
+                pending = self.runner.start(self.request, "completed-drive")
+        self.assertEqual(pending.phase, Phase.AWAITING_APPROVAL)
+        self.assertEqual(self.store.get(pending.id), pending)
+
+    def test_lease_cleanup_lock_preserves_original_error(self):
+        run = Run("interrupted-drive", self.request)
+        self.store.create(run)
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            with patch("agentrelay.store.BUSY_TIMEOUT_SECONDS", 0.01):
+                with self.assertRaisesRegex(Conflict, "original error"):
+                    with self.store.execution_lease(run.id):
+                        writer.execute("BEGIN IMMEDIATE")
+                        raise Conflict("original error")
 
     def test_cli_reopens_checkpoint_and_publishes_only_after_approval(self):
         started = self.cli("start", str(self.example), "--run-id", "brief")

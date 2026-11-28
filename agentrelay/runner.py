@@ -10,7 +10,7 @@ from .agents import Agents
 from .domain import ACTIVE_PHASES, Approval, BriefRequest, ProviderConfig, Run
 from .provider import OpenAIAnalyst
 from .store import SQLiteStore
-from .workflow import RUN_TIMEOUT, advance, decide, initialize_deadline, utc_now
+from .workflow import RUN_TIMEOUT, advance, decide, initialize_deadline, stage_timeout_for, utc_now
 
 
 class Runner:
@@ -71,7 +71,7 @@ class Runner:
                 assert run.deadline_at is not None
                 remaining = (run.deadline_at - self.now()).total_seconds()
                 self.store.renew_execution_lease(
-                    run.id, lease, stage_budget=min(run.stage_timeout_seconds or 0, remaining),
+                    run.id, lease, stage_budget=max(0.0, min(stage_timeout_for(run), remaining)),
                 )
                 transition = advance(run, agents, now=self.now, elapsed_clock=self.elapsed_clock)
                 run = self.store.save(run, transition, lease=lease)

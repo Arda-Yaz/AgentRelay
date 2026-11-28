@@ -30,6 +30,12 @@ FINDINGS = [
      "evidence_ids": ["b-stability"]},
 ]
 
+FIXTURE_CLAIMS = {
+    "latency fell by 40%": "a-latency",
+    "burst errors doubled": "a-errors",
+    "the error rate stayed stable under bursts": "b-stability",
+}
+
 
 def completion(findings: list[dict]) -> dict:
     return {
@@ -93,6 +99,52 @@ def covers_observations(first: str, second: str) -> bool:
     )
 
 
+def score_fixture_claims(findings: list[dict]) -> dict[str, bool]:
+    """Score the labeled prose of this synthetic fixture."""
+    covered = set()
+    supported = correctly_cited = True
+    owner = {item["id"]: item["alternative"] for item in REQUEST["evidence"]}
+    for finding in findings:
+        for clause in re.split(r"[.!?;]|\b(?:but|however|whereas|while)\b", finding["summary"].casefold()):
+            clause = " ".join(clause.split()).strip(", ")
+            if not clause:
+                continue
+            evidence_id = FIXTURE_CLAIMS.get(clause)
+            if evidence_id is None or owner[evidence_id] != finding["alternative"]:
+                supported = False
+                continue
+            covered.add(evidence_id)
+            if evidence_id not in finding["evidence_ids"]:
+                correctly_cited = False
+    return {
+        "supported_claims": supported,
+        "complete_observations": covered == owner.keys(),
+        "claim_evidence_links": correctly_cited,
+    }
+
+
+def evaluate_fixture_claims() -> list[dict]:
+    first = FINDINGS[0]
+    cases = [
+        ("claim-control", first, []),
+        ("same-alternative-wrong-citation", {**first, "evidence_ids": ["a-latency"]}, ["claim_evidence_links"]),
+        ("reversed-observation", {**first, "summary": first["summary"].replace("fell", "rose")},
+         ["supported_claims", "complete_observations"]),
+        ("missing-counter-observation", {**first, "summary": "Latency fell by 40%."}, ["complete_observations"]),
+        ("unsupported-extra-claim", {**first, "summary": first["summary"] + " Cache A eliminated every outage."},
+         ["supported_claims"]),
+    ]
+    reports = []
+    for case, candidate, expected_failures in cases:
+        checks = score_fixture_claims([candidate, FINDINGS[1]])
+        failed_checks = [name for name, passed in checks.items() if not passed]
+        reports.append({
+            "id": case, **checks, "expected_failed_checks": expected_failures, "failed_checks": failed_checks,
+            "passed": set(failed_checks) == set(expected_failures),
+        })
+    return reports
+
+
 def evaluate(directory: Path, model: str, *, run_id: str, port: str | None) -> dict[str, bool]:
     request_file = directory / "request.json"
     request_file.write_text(json.dumps(REQUEST), encoding="utf-8")
@@ -138,6 +190,8 @@ def evaluate(directory: Path, model: str, *, run_id: str, port: str | None) -> d
         first = findings[0]["summary"] if findings else ""
         second = findings[1]["summary"] if len(findings) > 1 else ""
         checks["critical_observations_in_summary"] = covers_observations(first, second)
+        if port is not None:
+            checks.update(score_fixture_claims(findings))
         pending = run["phase"] == "awaiting_approval" and run["result"] is None
         approved = cli(
             "decide", run_id, "approve", "--version", str(run["version"]),
@@ -175,6 +229,8 @@ def main() -> int:
                 reports.append({"id": case, **checks, "passed": all(checks.values())})
             except (OSError, ValueError, subprocess.SubprocessError):
                 reports.append({"id": case, "passed": False, "error": "CLI evaluation failed"})
+    if not args.live_model:
+        reports.extend(evaluate_fixture_claims())
     passed = sum(report["passed"] for report in reports)
     print(json.dumps({"mode": "live" if args.live_model else "mock", "passed": passed, "total": len(reports),
                       "cases": reports}, indent=2))

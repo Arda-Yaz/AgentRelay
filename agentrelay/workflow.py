@@ -16,6 +16,10 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def stage_timeout_for(run: Run) -> float:
+    return run.stage_timeout_seconds or STAGE_TIMEOUT_SECONDS
+
+
 class Conflict(RuntimeError):
     """The version or phase no longer matches the requested operation."""
 
@@ -56,7 +60,7 @@ def advance(
         return _fail(run, "run_deadline_exceeded")
 
     started = elapsed_clock()
-    stage_timeout = run.stage_timeout_seconds or STAGE_TIMEOUT_SECONDS
+    stage_timeout = stage_timeout_for(run)
     model_calls: list[ModelCall] = []
     deadline = StageDeadline(
         started + min(remaining, stage_timeout), elapsed_clock, model_calls.append,

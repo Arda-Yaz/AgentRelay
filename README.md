@@ -12,7 +12,7 @@ python evaluation/run.py
 python -m evaluation.model
 ```
 
-The first command tests workflow invariants, persistence, concurrency, and provider failures. The second checks the exact routes and public outputs for approval, rejection, incomplete coverage, and empty evidence. The third checks three synthetic cases: conflicting observations, a citation belonging to another alternative, and an unknown citation. Both evaluators emit per-case JSON and return a nonzero exit code if a criterion fails. The CI matrix targets Linux and Windows with Python 3.11 and 3.14.
+The first command tests workflow invariants, persistence, concurrency, and provider failures. The second checks the exact routes and public outputs for approval, rejection, incomplete coverage, and empty evidence. The third uses fake HTTP to check conflicting observations, a citation belonging to another alternative, and an unknown citation. It also scores five labeled prose fixtures: a correct control, a wrong citation from the same alternative, a reversed observation, a missing counter-observation, and an unsupported extra claim. These checks score the fixed fixture wording. Both evaluators emit per-case JSON and return a nonzero exit code if a case fails. The CI matrix targets Linux and Windows with Python 3.11 and 3.14.
 
 ## Run a brief
 
@@ -93,12 +93,12 @@ The orchestrator owns routing. It passes typed values between agents and commits
 
 The CLI returns a success exit code when it handles the command, including when it reports a terminal workflow outcome. Inspect `phase` and `result` to consume workflow outcomes programmatically.
 
-`trace` reports committed transitions, attempt numbers, elapsed stage time, and structured failure causes under the run ID. OpenAI attempts add `model_calls` with the configured model, outcome, duration, and token counts when supplied. Count `stage_retry` events for the committed retry total. Trace omits keys, input and output text, and exception messages. `show` includes the supplied evidence and approval rationale, so keep the local database in an access-controlled directory. Schema versions 1 and 2 migrate when opened. Legacy runs default to local mode, and legacy active runs receive a deadline on their next `drive`.
+`trace` reports committed transitions, attempt numbers, elapsed stage time, and structured failure causes under the run ID. Committed OpenAI attempts add `model_calls` with the configured model, outcome, duration, and token counts when supplied. An interrupted request that reached the provider before its checkpoint committed can be missing from these counts, so use provider-side records for billing. Count `stage_retry` events for the committed retry total. Trace omits keys, input and output text, and exception messages. `show` includes the supplied evidence and approval rationale, so keep the local database in an access-controlled directory. Schema versions 1 and 2 migrate when opened. Inspection of an up-to-date database opens it without acquiring a write lock. Legacy runs default to local mode, and legacy active runs receive a deadline on their next `drive`.
 
 ## Operating limits
 
 - AgentRelay runs on one host with a local SQLite file. Local agents are deterministic. The automated reviewer checks structure and evidence links, and the human approver judges the substance.
-- The executor lease lasts at least ten seconds from its last renewal and covers the effective attempt budget plus a five-second SQLite lock allowance. A concurrent `drive` receives a conflict while the lease is live. Recovery can repeat a provider request whose outcome did not commit.
+- The executor lease lasts at least ten seconds from its last renewal and covers the effective attempt budget plus two five-second SQLite lock allowances, one for the renewal commit and one for acquiring the checkpoint write lock. A concurrent `drive` receives a conflict while the lease is live. If release fails, the lease expires on its own. Recovery can repeat a provider request whose outcome did not commit.
 - By default the active workflow has 30 seconds from admission, including time between commands. An attempt gets up to five seconds within that budget. Use `--run-timeout` (1–900 seconds) and `--stage-timeout` (1–120 seconds) on `start` to change these limits. Deadlines bound output acceptance. A blocked adapter can delay process exit.
 - Each stage visit permits two retries after the first attempt. Automated review can request one revision. Pending human decisions have no expiry.
 
