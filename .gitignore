@@ -6,3 +6,10 @@ __pycache__/
 *.sqlite3-shm
 *.sqlite3-wal
 /.agentrelay-git/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.local.md
+HANDOFF.md
